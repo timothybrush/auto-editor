@@ -7,7 +7,7 @@ when defined(macosx):
   import std/osproc
 
 import ../log
-import ./term
+import ../lib/term
 
 when not defined(windows):
   var termResized {.global.}: Atomic[bool]
@@ -184,7 +184,7 @@ proc initBar*(barType: BarType): Bar =
       try:
         let (dateFormat, _) = execCmdEx("defaults read com.apple.menuextra.clock Show24Hour")
         ampm = dateFormat == "0\n"
-      except:
+      except OSError, IOError:
         discard
 
   let config = BarConfig(icon: icon, chars: chars, brackets: brackets,
