@@ -1009,7 +1009,7 @@ func scaledVideoResolution*(resolution: (int32, int32),
     max(int32(round(resolution[1].float64 * scale)) and not 1'i32, 2),
   )
 
-proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
+proc makeNewVideoFrames*(output: var OutputContainer, timeline: v3, args: mainArgs,
     video: VideoSettings, myCache: MediaCache, startIndex = 0'i64,
     stop: ptr Atomic[bool] = nil, keep: VideoSources = nil):
     (ptr AVCodecContext, ptr AVStream, iterator(): (ptr AVFrame, int64)) =
@@ -1017,6 +1017,11 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
   ## call, freeing what it holds (a preview abandons a render this way).
   ## With `keep`, sources' decoders come from it and stay in it at the end,
   ## for the next render to pick up where this one left off.
+  # What this returns outlives the call, and capturing the timeline would
+  # copy it whole. It is borrowed instead: the caller keeps it alive and
+  # unmoved until done with the result.
+  let tlPtr = addr timeline
+  template tl: v3 = tlPtr[]
 
   # One state object per source (decoders, seek bookkeeping, still/held frame
   # caches, loop accounting). Still-image sources (overlay logos/watermarks)
@@ -1077,6 +1082,10 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
   # animated effect, whose key changes every frame, holds at most two.
   var fxGraphs: seq[tuple[key: GraphKey, graph: Graph, usedAt: int64]] = @[]
   var fxGraph: Graph = nil # the one `withFxGraph` last selected
+  # A filter that syncs its inputs (overlay, alphamerge, maskedmerge) emits
+  # once each holds a frame of one timestamp, so a kept graph of them is
+  # given every set of frames at the next one.
+  var syncPts = 0'i64
   # Mask/confine mattes (gray8), one per shape and size so the per-pixel shape
   # math runs once, not every frame, however many layers are masked. Freed
   # like the graphs, once a whole frame passes without it.
@@ -1370,26 +1379,27 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     let col = keyColor(effect, frame)
     let isChroma = effect.kind == actChromaKey
     var bgFrame = makeSolid(w, h, tl.bg, solidTag)
-    frame.pts = 0
-    bgFrame.pts = 0
-    let g = newGraph()
-    let bgSrc = g.add("buffer", bufArgsOf(bgFrame))
-    let fgSrc = g.add("buffer", bufArgsOf(frame))
-    let toAlpha = g.add("format", "pix_fmts=" & (if isChroma: "yuva420p" else: "rgba"))
-    let keyer = g.add((if isChroma: "chromakey" else: "colorkey"),
-      &"{col}:{effect.similar}:{effect.blend}")
-    let ov = g.add("overlay", "format=yuv420")
-    discard g.linkNodes(fgSrc, toAlpha, keyer)
-    g.link(bgSrc, ov, 0, 0) # background on the bottom pad
-    g.link(keyer, ov, 0, 1) # keyed frame on top
-    g.link(ov, g.add("buffersink"))
-    g.configure()
-    g.pushIdx(0, bgFrame)
-    g.pushIdx(1, frame)
-    g.flushIdx(0)
-    g.flushIdx(1)
-    result = g.pull()
-    g.cleanup()
+    withFxGraph(fxId(effect.kind, frame, f0 = effect.similar, f1 = effect.blend,
+        i0 = 1, col = packRGB(effect.color))):
+      let bgSrc = fxGraph.add("buffer", bufArgsOf(bgFrame))
+      let fgSrc = fxGraph.add("buffer", bufArgsOf(frame))
+      let toAlpha = fxGraph.add("format",
+        "pix_fmts=" & (if isChroma: "yuva420p" else: "rgba"))
+      let keyer = fxGraph.add((if isChroma: "chromakey" else: "colorkey"),
+        &"{col}:{effect.similar}:{effect.blend}")
+      let ov = fxGraph.add("overlay", "format=yuv420")
+      discard fxGraph.linkNodes(fgSrc, toAlpha, keyer)
+      fxGraph.link(bgSrc, ov, 0, 0) # background on the bottom pad
+      fxGraph.link(keyer, ov, 0, 1) # keyed frame on top
+      fxGraph.link(ov, fxGraph.add("buffersink"))
+      fxGraph.configure()
+    inc syncPts
+    bgFrame.pts = syncPts
+    frame.pts = syncPts
+    fxGraph.move(bgFrame, 0)
+    fxGraph.move(frame, 1)
+    result = fxGraph.pull()
+    result.pts = 0
     av_frame_free(addr bgFrame)
     av_frame_free(addr frame)
 
@@ -1414,28 +1424,27 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
   proc alphamergeOnto(frame0, matte: ptr AVFrame): ptr AVFrame =
     ## Set `frame`'s alpha from the gray matte (cheap; no per-pixel geq).
     var frame = frame0
-    frame.pts = 0
     var m = av_frame_clone(matte) # cached matte; push a fresh ref
-    m.pts = 0
-    let g = newGraph()
-    let fSrc = g.add("buffer", bufArgsOf(frame))
-    let mSrc = g.add("buffer", bufArgsOf(m))
-    let toGbrp = g.add("format", "pix_fmts=gbrp")
-    let am = g.add("alphamerge")
-    let toRgba = g.add("format", "pix_fmts=rgba")
-    let sink = g.add("buffersink")
-    discard g.linkNodes(fSrc, toGbrp)
-    g.link(toGbrp, am, 0, 0)
-    g.link(mSrc, am, 0, 1)
-    g.link(am, toRgba)
-    g.link(toRgba, sink)
-    g.configure()
-    g.pushIdx(0, frame)
-    g.pushIdx(1, m)
-    g.flushIdx(0)
-    g.flushIdx(1)
-    result = g.pull()
-    g.cleanup()
+    withFxGraph(fxId(actMask, frame, i0 = 1)):
+      let fSrc = fxGraph.add("buffer", bufArgsOf(frame))
+      let mSrc = fxGraph.add("buffer", bufArgsOf(m))
+      let toGbrp = fxGraph.add("format", "pix_fmts=gbrp")
+      let am = fxGraph.add("alphamerge")
+      let toRgba = fxGraph.add("format", "pix_fmts=rgba")
+      let sink = fxGraph.add("buffersink")
+      discard fxGraph.linkNodes(fSrc, toGbrp)
+      fxGraph.link(toGbrp, am, 0, 0)
+      fxGraph.link(mSrc, am, 0, 1)
+      fxGraph.link(am, toRgba)
+      fxGraph.link(toRgba, sink)
+      fxGraph.configure()
+    inc syncPts
+    frame.pts = syncPts
+    m.pts = syncPts
+    fxGraph.move(frame, 0)
+    fxGraph.move(m, 1)
+    result = fxGraph.pull()
+    result.pts = 0
     av_frame_free(addr m)
     av_frame_free(addr frame)
 
@@ -1443,22 +1452,21 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     ## Flatten an alpha-shaped rgba frame over a solid `-bg` (base-track mask).
     var top = frame0
     var bgFrame = makeSolid(top.width, top.height, tl.bg, solidTag)
-    top.pts = 0
-    bgFrame.pts = 0
-    let g = newGraph()
-    let bgSrc = g.add("buffer", bufArgsOf(bgFrame))
-    let fgSrc = g.add("buffer", bufArgsOf(top))
-    let ov = g.add("overlay", "format=yuv420")
-    g.link(bgSrc, ov, 0, 0)
-    g.link(fgSrc, ov, 0, 1)
-    g.link(ov, g.add("buffersink"))
-    g.configure()
-    g.pushIdx(0, bgFrame)
-    g.pushIdx(1, top)
-    g.flushIdx(0)
-    g.flushIdx(1)
-    result = g.pull()
-    g.cleanup()
+    withFxGraph(fxId(actMask, top, i0 = 2)):
+      let bgSrc = fxGraph.add("buffer", bufArgsOf(bgFrame))
+      let fgSrc = fxGraph.add("buffer", bufArgsOf(top))
+      let ov = fxGraph.add("overlay", "format=yuv420")
+      fxGraph.link(bgSrc, ov, 0, 0)
+      fxGraph.link(fgSrc, ov, 0, 1)
+      fxGraph.link(ov, fxGraph.add("buffersink"))
+      fxGraph.configure()
+    inc syncPts
+    bgFrame.pts = syncPts
+    top.pts = syncPts
+    fxGraph.move(bgFrame, 0)
+    fxGraph.move(top, 1)
+    result = fxGraph.pull()
+    result.pts = 0
     av_frame_free(addr bgFrame)
     av_frame_free(addr top)
 
@@ -1466,37 +1474,36 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     ## Merge `effected` over `saved` weighted by the gray `matte` (in gbrp, so
     ## the per-plane merge is clean), then back to the original format.
     let origFmt = AVPixelFormat(saved.format)
-    saved.pts = 0
-    effected.pts = 0
     var m = av_frame_clone(matte) # cached matte; push a fresh ref
-    m.pts = 0
-    let g = newGraph()
-    let bSrc = g.add("buffer", bufArgsOf(saved))
-    let oSrc = g.add("buffer", bufArgsOf(effected))
-    let mSrc = g.add("buffer", bufArgsOf(m))
-    let bFmt = g.add("format", "pix_fmts=gbrp")
-    let oFmt = g.add("format", "pix_fmts=gbrp")
-    let mFmt = g.add("format", "pix_fmts=gbrp")
-    let mm = g.add("maskedmerge")
-    let toOrig = g.add("format", &"pix_fmts={$origFmt}")
-    let sink = g.add("buffersink")
-    discard g.linkNodes(bSrc, bFmt)
-    discard g.linkNodes(oSrc, oFmt)
-    discard g.linkNodes(mSrc, mFmt)
-    g.link(bFmt, mm, 0, 0)
-    g.link(oFmt, mm, 0, 1)
-    g.link(mFmt, mm, 0, 2)
-    g.link(mm, toOrig)
-    g.link(toOrig, sink)
-    g.configure()
-    g.pushIdx(0, saved)
-    g.pushIdx(1, effected)
-    g.pushIdx(2, m)
-    g.flushIdx(0)
-    g.flushIdx(1)
-    g.flushIdx(2)
-    result = g.pull()
-    g.cleanup()
+    withFxGraph(fxId(actConfine, saved, i0 = effected.width, i1 = effected.height,
+        i2 = effected.format)):
+      let bSrc = fxGraph.add("buffer", bufArgsOf(saved))
+      let oSrc = fxGraph.add("buffer", bufArgsOf(effected))
+      let mSrc = fxGraph.add("buffer", bufArgsOf(m))
+      let bFmt = fxGraph.add("format", "pix_fmts=gbrp")
+      let oFmt = fxGraph.add("format", "pix_fmts=gbrp")
+      let mFmt = fxGraph.add("format", "pix_fmts=gbrp")
+      let mm = fxGraph.add("maskedmerge")
+      let toOrig = fxGraph.add("format", &"pix_fmts={$origFmt}")
+      let sink = fxGraph.add("buffersink")
+      discard fxGraph.linkNodes(bSrc, bFmt)
+      discard fxGraph.linkNodes(oSrc, oFmt)
+      discard fxGraph.linkNodes(mSrc, mFmt)
+      fxGraph.link(bFmt, mm, 0, 0)
+      fxGraph.link(oFmt, mm, 0, 1)
+      fxGraph.link(mFmt, mm, 0, 2)
+      fxGraph.link(mm, toOrig)
+      fxGraph.link(toOrig, sink)
+      fxGraph.configure()
+    inc syncPts
+    saved.pts = syncPts
+    effected.pts = syncPts
+    m.pts = syncPts
+    fxGraph.pushIdx(0, saved)
+    fxGraph.pushIdx(1, effected)
+    fxGraph.pushIdx(2, m)
+    result = fxGraph.pull()
+    result.pts = 0
     av_frame_free(addr m)
 
   proc applyEffects(frame0: ptr AVFrame, effects: Actions, local, clipDur: int,
@@ -1537,7 +1544,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         body
 
     template throughFxGraph() =
-      fxGraph.push(frame)
+      fxGraph.move(frame)
       av_frame_free(addr frame)
       frame = fxGraph.pull()
 
@@ -2165,7 +2172,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
       let filt = fxGraph.add("rotate", &"a={rad}:ow=rotw({rad}):oh=roth({rad}):c={bg}")
       let bsink = fxGraph.add("buffersink")
       fxGraph.linkNodes(bsrc, filt, bsink).configure()
-    fxGraph.push(frame)
+    fxGraph.move(frame)
     av_frame_free(addr frame)
     result[0] = fxGraph.pull()
 
@@ -2210,12 +2217,11 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
           dRow[x * 4 + c] = uint8(clamp(t * (1 - wy) + b * wy + 0.5'f32, 0, 255))
     return dst
 
-  # Each pair of frames an overlay graph is given takes the next timestamp.
-  var overlayPts = 0'i64
-
   proc overlayFrame(base, top: ptr AVFrame; x, y: float32;
-      scale: float32): ptr AVFrame =
+      scale: float32; takeBase: bool): ptr AVFrame =
     ## Composite `top` over `base` at (x, y), preserving the overlay's alpha.
+    ## With `takeBase` the base's picture goes to the graph, which can then
+    ## draw on it where it is, and `base` is left empty.
     ## (x, y) may be fractional: `overlay` places the integer part (it only does
     ## whole pixels) and a bilinear shift places the sub-pixel remainder, so a slow
     ## animated position slides smoothly.
@@ -2259,10 +2265,11 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
       fxGraph.configure()
     fxGraph.command("overlay", "x", $ix)
     fxGraph.command("overlay", "y", $iy)
-    inc overlayPts
-    base.pts = overlayPts
-    upper.pts = overlayPts
-    fxGraph.pushIdx(0, base)
+    inc syncPts
+    base.pts = syncPts
+    upper.pts = syncPts
+    if takeBase: fxGraph.move(base, 0)
+    else: fxGraph.pushIdx(0, base)
     fxGraph.pushIdx(1, upper)
     result = fxGraph.pull()
     result.pts = 0
@@ -2335,10 +2342,12 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         srcSecs = o.srcSecs)
     acc
 
-  proc overlayObj(acc: ptr AVFrame, o: VideoFrame): ptr AVFrame =
+  proc overlayObj(acc: ptr AVFrame, o: VideoFrame, takeAcc = false): ptr AVFrame =
     ## `o` composited over `acc` as a new frame, or nil when `o` has no frame
     ## for this position (its source ended, or hasn't started), so the base
-    ## shows through rather than an opaque bg-filled fallback.
+    ## shows through rather than an opaque bg-filled fallback. `takeAcc` is
+    ## for a caller done with `acc` once there is a new frame, as
+    ## `overlayFrame` has it.
     var (top, topDidDecode) = decodeClipFrame(o)
     if not topDidDecode or top == nil or top.width <= 0 or top.height <= 0:
       if top != nil: av_frame_free(addr top)
@@ -2369,7 +2378,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
       oscale = 1
       ox = cx - top.width.float32 / 2
       oy = cy - top.height.float32 / 2
-    result = overlayFrame(acc, top, ox, oy, oscale)
+    result = overlayFrame(acc, top, ox, oy, oscale, takeAcc)
     av_frame_free(addr top)
 
   func placed(o: VideoFrame): bool =
@@ -2524,7 +2533,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
             else:
               if acc == nil:
                 acc = makeSolid(tl.res[0], tl.res[1], tl.bg, solidTag)
-              let newAcc = overlayObj(acc, o)
+              let newAcc = overlayObj(acc, o, takeAcc = true)
               if newAcc != nil:
                 av_frame_free(addr acc)
                 acc = newAcc
