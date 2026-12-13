@@ -200,6 +200,10 @@ proc rescale*(self: var v3, tb: AVRational) {.raises: [ActionParseError].} =
   for track in self.windows.mitems:
     for w in track.mitems:
       span(w.start, w.dur)
+  for m in self.markers.mitems:
+    # A point stays a point.
+    if m.dur == 0: m.start = at(m.start)
+    else: span(m.start, m.dur)
   self.tb = tb
 
 func hasBaseVideo*(tl: v3): bool {.inline.} =
@@ -277,6 +281,10 @@ proc mutHelper(tl: var v3, mi: MediaInfo, clips: seq[Clip]) =
   tl.updateNumberOfSrc()
 
 
+proc checkedBounds(startFrame, endFrame: int64, speed: float64): (int64, int64) =
+  try: clipBounds(startFrame, endFrame, speed)
+  except ValueError as e: error e.msg
+
 proc linearClips(src: ptr string, effects: seq[Actions], actionIndex: seq[int],
     start: int64, clips2: var seq[Clip2]): seq[Clip] {.inline.} =
   var timelineStart = start
@@ -298,7 +306,7 @@ proc linearClips(src: ptr string, effects: seq[Actions], actionIndex: seq[int],
     clips2.add Clip2(start: chunk[0], `end`: chunk[1], effect: e)
 
     if speed != 99999.0:
-      let (offset, dur) = clipBounds(chunk[0], chunk[1], speed)
+      let (offset, dur) = checkedBounds(chunk[0], chunk[1], speed)
       if dur != 0:
         result.add Clip(src: src, start: timelineStart, dur: dur,
           offset: offset, effects: e)
@@ -372,7 +380,7 @@ proc mapMarkers*(tl: var v3, markers: openArray[SourceMarker]) =
       var speed = 1.0
       for a in group:
         if a.kind == actSpeed: speed *= a.val
-      let (clipOffset, dur) = clipBounds(chunk.start, chunk.`end`, speed)
+      let (clipOffset, dur) = checkedBounds(chunk.start, chunk.`end`, speed)
       if dur > 0:
         span.kept = true
         span.clip = Clip(start: timelineStart, dur: dur, offset: clipOffset,
@@ -434,7 +442,7 @@ proc initNonLinear(src: ptr string, tb: AVRational, mi: MediaInfo,
         if effect.kind == actSpeed:
           speed *= effect.val
 
-      let (offset, dur) = clipBounds(clip2.start, clip2.`end`, speed)
+      let (offset, dur) = checkedBounds(clip2.start, clip2.`end`, speed)
       if dur != 0:
         clips.add(Clip(src: src, start: start, dur: dur, offset: offset,
             effects: clip2.effect))
@@ -478,7 +486,7 @@ proc toNonLinear*(src: ptr string, tb: AVRational, mi: MediaInfo,
   for chunk in chunks:
     # Check the float32 that gets stored: a tiny float64 underflows to 0.
     if chunk[2].float32 > 0.0 and chunk[2].float32 < 99999.0:
-      let (offset, dur) = clipBounds(chunk[0], chunk[1], chunk[2])
+      let (offset, dur) = checkedBounds(chunk[0], chunk[1], chunk[2])
       if dur != 0:
         let action =
           if chunk[2] == 1.0:
@@ -507,7 +515,10 @@ proc applyArgs*(tl: var v3, args: mainArgs, audio: AudioSettings) =
   if audio.layout != "":
     tl.layout = initLayout(audio.layout)
   if args.frameRate != AVRational(num: 0, den: 0):
-    tl.tb = args.frameRate
+    # An imported timeline counts in its own rate's frames; one built from
+    # media is already at this rate.
+    try: tl.rescale(args.frameRate)
+    except ActionParseError as e: error e.msg
   if args.background.isSome:
     tl.bg = args.background.get()
 
