@@ -224,15 +224,28 @@ template eachPixel(res: var Img, w, h: int, body: untyped) =
   ## `body` sets `c` for the pixel at `x`, `y`, whose center is `u`, `v` as a
   ## fraction of the frame.
   res = newImgUninit(w, h)
-  let dst = addr res
+  let dp = res.pixels
   eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
+    # Pixels go to a stack buffer first: clang can't prove a store into the
+    # picture leaves the captures alone, and would reload each after it.
+    const run = 256
+    var buf {.noinit.}: array[run * 3, uint8]
+    let (dp, pw, ph) = (dp, w, h)
     for y {.inject.} in y0 ..< y1:
-      for x {.inject.} in 0 ..< w:
-        let u {.inject, used.} = (x.float32 + 0.5'f32) / w.float32
-        let v {.inject, used.} = (y.float32 + 0.5'f32) / h.float32
-        var c {.inject.}: C
-        body
-        dst[].put(x, y, c))
+      var x0 = 0
+      while x0 < pw:
+        let n = min(run, pw - x0)
+        for k in 0 ..< n:
+          let x {.inject.} = x0 + k
+          let u {.inject, used.} = (x.float32 + 0.5'f32) / pw.float32
+          let v {.inject, used.} = (y.float32 + 0.5'f32) / ph.float32
+          var c {.inject.}: C
+          body
+          buf[k * 3] = uint8(clamp(c.r + 0.5'f32, 0, 255))
+          buf[k * 3 + 1] = uint8(clamp(c.g + 0.5'f32, 0, 255))
+          buf[k * 3 + 2] = uint8(clamp(c.b + 0.5'f32, 0, 255))
+        copyMem(addr dp[(y * pw + x0) * 3], addr buf[0], n * 3)
+        x0 += n)
 
 proc mixImg(a, b: Img, t: float32): Img =
   # At the ends the mix rounds back to one picture exactly.
@@ -262,16 +275,20 @@ proc blurAcross(src: ptr Img, rx, xLo, xHi: int): Img =
   let dst = addr result
   let n = 2 * rx + 1
   eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
+    # Locals, since a byte store could alias the captures and force each to
+    # be reloaded.
+    let (sp, dp, w, rx, n, xLo, xHi) = (src[].pixels, dst[].pixels, w, rx, n,
+      xLo, xHi)
     for y in y0 ..< y1:
       let row = y * w * 3
       for ch in 0 .. 2:
         var s = 0
         for k in xLo - rx .. xLo + rx:
-          s += src.px[row + clamp(k, 0, w - 1) * 3 + ch].int
+          s += sp[row + clamp(k, 0, w - 1) * 3 + ch].int
         for x in xLo .. xHi:
-          dst.px[row + x * 3 + ch] = uint8((s + n div 2) div n)
-          s += src.px[row + min(x + rx + 1, w - 1) * 3 + ch].int -
-            src.px[row + max(x - rx, 0) * 3 + ch].int)
+          dp[row + x * 3 + ch] = uint8((s + n div 2) div n)
+          s += sp[row + min(x + rx + 1, w - 1) * 3 + ch].int -
+            sp[row + max(x - rx, 0) * 3 + ch].int)
 
 proc boxBlur(im: Img, rx, ry: int): Img =
   ## A box blur `rx` pixels across and `ry` down, by running sums.
