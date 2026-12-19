@@ -1,27 +1,24 @@
-# 31.12.0
+# 31.12.1
 
 ## Major
  -
 
 ## Features
- - Add `--intro-margin` and `--outro-margin`. They set how much to keep before the first loud section and after the last one, in place of `--margin` there.
- - H.264 in mp4 and mov from libx264 marks the B frames a player can drop, which makes scrubbing smoother.
+ - A clip with zero speed in a timeline is now a frame hold. It shows the one frame at its offset. It exports as each editor's own hold, (or as a near-zero speed as polyfill). 
+ - `--output` can name a directory, existing or with a trailing slash. The output goes inside it as `<input>_ALTERED.<ext>`, instead of beside it under the directory's name.
 
 ## Performance
- - Animated `brightness` and `opacity`, overlays, `mask`, `confine` and the keyers keep their filter graphs from frame to frame instead of building them per frame: effect-heavy timelines render 1.5x to 4x faster.
- - An overlay placed at a fraction of a pixel, as a moving one is on most frames, is shifted about 2x to 3x faster.
- - Partial-lossless rendering takes H.264 and VP9 sources in any pixel format the encoder takes, not only yuv420p.
- - Decoding up to a far-off frame skips the frames no other frame is predicted from.
- - Reading a v3 timeline is about 5x faster and writing one about 3x, as each effect group is parsed and written once however many clips share it.
- - Loudness normalization copies its output less.
+ - Motion analysis scales and blurs frames on every core, up to 8: about 2.7x faster on 8 cores.
+ - Audio analysis on AAC input is 25% faster, and a default render 8% faster, from a faster TNS filter in the AAC decoder.
+ - Seeking in AV1 skips the frames no other frame is predicted from, as it already did for other codecs: a seek-heavy 4K AV1 render is 15-20% faster.
+ - Wipes, irises and other cheap transitions render are 15-35% faster. Blurs and convolutions are faster too.
 
 ## Fixes
- - `whisper` no longer repeats earlier lines or returns a short utterance as one long, nearly empty cue. Silence between utterances is left out of each segment, and `--prompt` now applies to every segment.
- - `whisper` no longer loses whole sentences with the Japanese parakeet model, which goes blank over a long segment or one with pauses in it. It now gets 8 second segments; other parakeet models keep 120.
- - A filename is taken as written. One with `%d` in it, like `shot%d.png`, was read as an image sequence, and one with a colon could be read as a protocol or fail to open. Both now work as inputs and outputs. A `%d` pattern no longer opens an image sequence.
- - `cache clean` reports a directory it can't remove instead of exiting quietly.
+ - Partial-lossless and HEVC output is seekable in QuickTime. HEVC is tagged `hvc1`, and x265 no longer crashes when the source's keyframes are further apart than its GOP.
+ - An imported timeline is rescaled to `--frame-rate` instead of keeping its frame counts, which made a 30 fps timeline read at 60 play in half the time.
+ - Clips with a speed in the `resolve` export show the same frames as the render, instead of one frame late. A frame hold there is muted.
+ - Check for negative frame rates, and ones above 1000. A rate some media declares greater than 1000 is clamped.
+ - A speed below 1/99999, or one that would make a clip overflow its length, is an error.
 
 ## Misc.
- - Now accepts a new type of license key that uses ML-DSA-65.
- - `--license-key` and `AE_PRIVATE_LK` now support using `@` to reference a file. That file can have single line comments with `#`
-
+ - Upgrade x265 to 4.4.
