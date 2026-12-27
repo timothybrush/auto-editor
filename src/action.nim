@@ -2345,6 +2345,46 @@ when not defined(nimscript):
       i = c.pos
     Actions(cast[int](p))
 
+  func isIdentity(a: Action): bool =
+    a.kind == actLuv and a.brighthue == luvBrighthueId and
+      a.contrast == luvContrastId and a.saturation == luvSaturationId
+
+  func addSimplifying*(list: var seq[Action], action: Action) =
+    ## Add `action`, or do with the action before it what the two come to:
+    ##  - `invert`, `hflip` or `vflip` twice over is no change, so the pair
+    ##    goes.
+    ##  - Each of `brighthue`, `contrast` and `saturation` parses to a color
+    ##    adjustment that sets only its own field, and a run of them is one
+    ##    pass over the picture. A field given again compounds: contrasts and
+    ##    saturations multiply, brightness shifts add.
+    if action.isIdentity: return
+    if list.len == 0 or list[^1].kind != action.kind:
+      list.add action
+      return
+    case action.kind
+    of actInvert, actHflip, actVflip:
+      list.setLen(list.len - 1)
+    of actLuv:
+      func scaled(x, y: float32): float32 =
+        # Whole millionths, so 1.2 by 1.5 is 1.8 and not 1.8000001.
+        float32(round(x.float64 * y.float64 * 1e6) / 1e6)
+      let prev = list[^1]
+      let hue = prev.brighthue.toFloat64 + action.brighthue.toFloat64
+      let contrast = scaled(prev.contrast, action.contrast)
+      let saturation = scaled(prev.saturation, action.saturation)
+      # A value typed past its range is refused, so a compound past it stays
+      # two passes: it has to read back from a timeline file.
+      if hue < -1.0 or hue > 1.0 or contrast < -2.0 or contrast > 2.0 or
+          saturation < 0.0 or saturation > 3.0:
+        list.add action
+        return
+      let both = Action(kind: actLuv, brighthue: toSnorm16(hue.float32),
+        contrast: contrast, saturation: saturation)
+      if both.isIdentity: list.setLen(list.len - 1)
+      else: list[^1] = both
+    else:
+      list.add action
+
   proc parseActions*(val: string): Actions =
     var list: seq[Action]
     # An `ease:` token sets a pending envelope that is stamped onto the animated
@@ -2378,34 +2418,29 @@ when not defined(nimscript):
             if not action.isTimed:
               action.easeDurUnit = pendUnit
               action.easeDur = pendDur
-          # Adjacent-fusion: collapse this actLuv into previous one if it's also actLuv.
-          # Per field, the non-identity value wins; later wins on genuine conflicts.
-          if action.kind == actLuv and list.len > 0 and list[^1].kind == actLuv:
-            var prev = list[^1]
-            if action.brighthue != luvBrighthueId: prev.brighthue = action.brighthue
-            if action.contrast != luvContrastId: prev.contrast = action.contrast
-            if action.saturation != luvSaturationId: prev.saturation = action.saturation
-            list[^1] = prev
-          else:
-            list.add action
+          list.add action
 
-    # Drop any all-identity actLuv (no-op), and canonicalize `loop`: it's a
-    # per-clip flag, not an ordered effect, so any number of `loop` tokens
-    # collapse into a single one at the front. This lets `firstIsLoop` answer in
-    # O(1) instead of rescanning a clip's effects for actLoop every frame.
+    # Canonicalize `loop`: it's a per-clip flag, not an ordered effect, so any
+    # number of `loop` tokens collapse into a single one at the front. This
+    # lets `firstIsLoop` answer in O(1) instead of rescanning a clip's effects
+    # for actLoop every frame. The rest are simplified as neighbors once the
+    # loops are out from between them.
     var pruned: seq[Action]
     var hasLoop = false
     for a in list:
-      if a.kind == actLuv and a.brighthue == luvBrighthueId and
-          a.contrast == luvContrastId and a.saturation == luvSaturationId:
-        discard
-      elif a.kind == actLoop:
+      if a.kind == actLoop:
         hasLoop = true
       else:
-        pruned.add a
+        pruned.addSimplifying a
     if hasLoop:
       pruned.insert(Action(kind: actLoop), 0)
     return newActions(pruned)
+
+  func texts*(act: Action): seq[string] =
+    ## `act` as strings that each parse as one action. Only a color
+    ## adjustment takes more than one: `$` joins its fields with commas, as
+    ## they are typed, and that doesn't parse as a single action.
+    if act.kind == actLuv: ($act).split(',') else: @[$act]
 
   func `$`*(a: Actions): string =
     if a.isCut: return "cut"
