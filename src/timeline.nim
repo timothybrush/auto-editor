@@ -116,15 +116,19 @@ func firstSource*(self: v3): ptr string {.raises: [].} =
       return alayer[0].src
   return nil
 
-func uniqueSources*(self: v3): HashSet[ptr string] {.raises: [].} =
-  for vlayer in self.v:
-    for video in vlayer:
-      if video.src != nil:
-        result.incl(video.src)
-  for alayer in self.a:
-    for audio in alayer:
-      if audio.src != nil:
-        result.incl(audio.src)
+func uniqueSources*(self: v3): OrderedSet[ptr string] {.raises: [].} =
+  ## Every source a clip uses, in the order the layers first use them. A
+  ## plain set's order follows the pointers' addresses, which change from run
+  ## to run, and so did whatever was numbered by it.
+  var last: ptr string = nil # neighboring clips mostly share a source
+  template take(layers: seq[seq[Clip]]) =
+    for layer in layers:
+      for clip in layer:
+        if clip.src != last:
+          last = clip.src
+          if last != nil: result.incl last
+  take self.v
+  take self.a
 
 proc updateNumberOfSrc*(self: var v3) {.raises: [].} =
   self.numberOfSrc = self.uniqueSources.len
@@ -918,9 +922,9 @@ func stem(path: string): string =
 
 proc setStreamTo0*(tl: var v3, interner: var StringInterner) =
   var createdDirs = initHashSet[string]()
-  var cache = initTable[string, MediaInfo]()
+  var made = initHashSet[string]()
 
-  proc makeTrack(i: int32, path: string): MediaInfo =
+  proc makeTrack(i: int32, path: string): string =
     let folder: string = path.parentDir / (path.stem & "_tracks")
     if folder notin createdDirs:
       try:
@@ -930,16 +934,13 @@ proc setStreamTo0*(tl: var v3, interner: var StringInterner) =
         createDir(folder)
       createdDirs.incl folder
 
-    let newtrack: string = folder / (path.stem & "_" & $i & ".wav")
-    if newtrack notin cache:
-      transcodeAudio(path, newtrack, i)
-      cache[newtrack] = initMediaInfo(newtrack)
-    return cache[newtrack]
+    result = folder / &"{path.stem}_{i}.wav"
+    if not made.containsOrIncl(result):
+      transcodeAudio(path, result, i)
 
   for layer in tl.a.mitems:
     for clip in layer.mitems:
       if clip.stream > 0:
-        let mi = makeTrack(clip.stream, clip.src[])
-        clip.src = interner.intern(mi.path)
+        clip.src = interner.intern(makeTrack(clip.stream, clip.src[]))
         clip.stream = 0
   tl.updateNumberOfSrc()
