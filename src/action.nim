@@ -187,6 +187,7 @@ type
   ArgDef* = object
     ## One argument of an action. Positional arguments come in order;
     ## `keyword` ones are written `name=value`, anywhere after them.
+    ## `optional`, `keyword` and `choices` are read by the desktop app alone.
     name*: string
     kind*: ArgKind
     range*: Option[RangeDoc] # every value, for keyframes; parseAction rejects others
