@@ -1,7 +1,7 @@
 import std/[algorithm, options, os, sets, strformat, tables]
 from std/math import round, ceil, exp, sin, PI
 import ./[action, av, ffmpeg, log, media, wavutil]
-import ./lib/[cliputil, lang, paths, transitions]
+import ./lib/[cliputil, lang, transitions]
 import ./util/[color, parse, rational, speedmap]
 
 type v1* = object
@@ -27,6 +27,11 @@ type Clip* = object
   offset*: int64
   stream*: int16
   effects*: uint32 # Reference to global effects in Timeline.
+
+func offsetMovedBy*(clip: Clip, effects: Actions, by: int64): int64 =
+  ## `clip`'s offset once its start has moved `by` frames. A hold's offset is
+  ## the frame it holds, which is the same wherever the clip starts.
+  if effects.hasHold: clip.offset else: clip.offset + by
 
 type Caption* = object
   ## A cue shown from `start` for `dur` timeline frames.
@@ -528,6 +533,10 @@ proc applyArgs*(tl: var v3, args: mainArgs, audio: AudioSettings) =
     tl.sr = args.sampleRate
   if args.resolution[0] != 0:
     tl.res = args.resolution
+  # A 4:2:0 picture has half a chroma sample to an odd row or column, and
+  # filters and encoders each round that their own way. An odd source, or an
+  # editor's odd sequence, loses the row or column instead.
+  tl.res = (max(tl.res[0] and not 1'i32, 2'i32), max(tl.res[1] and not 1'i32, 2'i32))
   if audio.layout != "":
     tl.layout = initLayout(audio.layout)
   if args.timebase != AVRational(num: 0, den: 0):
@@ -651,7 +660,7 @@ proc sliceClip*(tl: var v3, index: var EffectIndex, map: SpeedMap, clip: Clip,
   result.start = lo
   result.dur = hi - lo
   if not map.ramp:
-    result.offset = clip.offset + (lo - clip.start)
+    result.offset = clip.offsetMovedBy(tl.effects[clip.effects], lo - clip.start)
     return
   if lo == clip.start and hi == clip.start + clip.dur:
     return
@@ -846,18 +855,34 @@ proc bakeTransitions*(source: v3): v3 =
       var fadeOutStart = 0'i64
       var hasFadeOut = false
       var inCurve, outCurve = tkDissolve
+      # Once per clip, not per part: a ramp's map takes 512 speed lookups.
+      let speedMap = initSpeedMap(tl.effects[original.effects])
+      # Frames of a centered transition that come before the source's first.
+      var lead = 0'i64
 
       if plan[i].incoming >= 0:
         let t = transitions[plan[i].incoming]
         let before = (if t.alignment == taCenter: t.dur div 2 else: 0'i64)
-        clip.start -= before
-        clip.offset = max(0'i64, clip.offset - before)
-        clip.dur += before
+        # The clip reaches back only as far as its source does. Starting it
+        # the whole way back from the source's first frame would play all
+        # of it early, and a ramp's offset would be negative.
+        var have = before
+        if not tl.effects[clip.effects].hasHold:
+          if speedMap.ramp:
+            while have > 0 and speedMap.mean * (clip.offset.float +
+                clip.dur.float * speedMap.mediaAt(-have.float / clip.dur.float)) < -0.5:
+              dec have
+          else:
+            have = min(before, clip.offset)
+        lead = before - have
+        clip.offset = clip.offsetMovedBy(tl.effects[clip.effects], -have)
+        clip.start -= have
+        clip.dur += have
         # A window blends the clip in by itself.
         if isVideo:
           fadeInEnd = clip.start
         else:
-          fadeInEnd = clip.start + t.dur
+          fadeInEnd = clip.start - lead + t.dur
           inCurve = t.kind
 
       if plan[i].outgoing >= 0:
@@ -880,8 +905,6 @@ proc bakeTransitions*(source: v3): v3 =
       else:
         fadeOutStart = clipEnd
 
-      # Once per clip, not per part: a ramp's map takes 512 speed lookups.
-      let speedMap = initSpeedMap(tl.effects[original.effects])
       template addPart(lo, hi: int64, fadeIn, fadeOut: bool) =
         if hi > lo:
           var part = clip
@@ -889,7 +912,8 @@ proc bakeTransitions*(source: v3): v3 =
             part = tl.sliceClip(effectIndex, speedMap, original, lo, hi)
           else:
             part.start = lo
-            part.offset = clip.offset + (lo - clip.start)
+            part.offset = clip.offsetMovedBy(tl.effects[clip.effects],
+              lo - clip.start)
             part.dur = hi - lo
           if fadeIn:
             part.effects = tl.withRamp(rampCache, effectIndex, part.effects,
@@ -898,6 +922,16 @@ proc bakeTransitions*(source: v3): v3 =
             part.effects = tl.withRamp(rampCache, effectIndex, part.effects,
               outCurve, false, hi - lo)
           outTrack.add part
+
+      if lead > 0 and isVideo:
+        # The source's first frame stands in for the rest, as in an editor.
+        var acts: seq[Action]
+        for a in tl.effects[original.effects]:
+          if a.kind != actSpeed: acts.add a
+        acts.add Action(kind: actSpeed, val: 0)
+        outTrack.add Clip(src: clip.src, start: clip.start - lead, dur: lead,
+          offset: 0, stream: clip.stream,
+          effects: effectIndex.intern(tl.effects, newActions(acts)))
 
       addPart(clip.start, fadeInEnd, fadeIn = fadeInEnd > clip.start,
         fadeOut = false)
@@ -917,24 +951,23 @@ proc bakeTransitions*(source: v3): v3 =
   result.vt.setLen(0)
   result.at.setLen(0)
 
-func stem(path: string): string =
-  agSplitFile(path).name
-
 proc setStreamTo0*(tl: var v3, interner: var StringInterner) =
   var createdDirs = initHashSet[string]()
   var made = initHashSet[string]()
 
   proc makeTrack(i: int32, path: string): string =
-    let folder: string = path.parentDir / (path.stem & "_tracks")
+    # Named with the extension: shot.mov and shot.mkv in one folder would
+    # otherwise share their tracks, in this export and across later ones.
+    let name = path.extractFilename
+    let folder: string = path.parentDir / (name & "_tracks")
     if folder notin createdDirs:
       try:
         createDir(folder)
-      except OSError:
-        removeDir(folder)
-        createDir(folder)
+      except OSError as e:
+        error &"Could not create {folder}: {e.msg}"
       createdDirs.incl folder
 
-    result = folder / &"{path.stem}_{i}.wav"
+    result = folder / &"{name}_{i}.wav"
     if not made.containsOrIncl(result):
       transcodeAudio(path, result, i)
 

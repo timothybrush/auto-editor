@@ -630,7 +630,8 @@ proc getContainer*(cache: MediaCache, src: ptr string): InputContainer =
     cache.cns[src] = (try: open(src[]) except IOError as e: error e.msg)
   return cache.cns[src]
 
-const MaxOutputOptions = 2 # makeMedia sets at most frag_duration and movflags.
+# makeMedia sets at most frag_duration, movflags and a WebP's loop.
+const MaxOutputOptions = 3
 
 type OutputOptions* = object
   ## Small, inline option storage used while configuring the output muxer.
@@ -996,8 +997,12 @@ proc close*(self: OutputContainer) =
   close(self.formatCtx)
 
 proc abandon*(self: OutputContainer) =
-  ## Free a container that was never started, writing nothing.
+  ## Free a container without finishing its file: one that was never started,
+  ## or one an error stopped partway, whose file is left as far as it got.
   av_packet_free(addr self.packet)
+  if self.formatCtx.pb != nil and
+      (self.formatCtx.oformat.flags and AVFMT_NOFILE) == 0:
+    discard avio_closep(addr self.formatCtx.pb)
   avformat_free_context(self.formatCtx)
 
 

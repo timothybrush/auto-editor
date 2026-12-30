@@ -1,6 +1,6 @@
 import std/[atomics, json, math, sequtils, strformat, strutils, tables]
 import ../[action, av, ffmpeg, graph, log, resampler, timeline]
-import ../lib/[biquad, dnorm16]
+import ../lib/[audioutil, biquad, dnorm16]
 import ../util/rational
 import ./convolve
 
@@ -107,6 +107,7 @@ type
     # configurations mid-way (AAC), and `get` fills a buffer sized by `layout`.
     resampler: AudioResampler
     carry: seq[int16] ## decoded past the last `get`'s end, for a sequential one
+    carryLead: int ## samples of silence the stream leaves before `carry`
 
 func clamp16(v: int32): int16 {.inline.} =
   int16(max(-32768'i32, min(32767'i32, v)))
@@ -122,8 +123,9 @@ proc toInt16(frame: ptr AVFrame, srcStart, count: int, dst: var seq[int16],
   ## those are dropped. False for a sample format it doesn't read.
   let frameChannels = frame.ch_layout.nb_channels.int
   let fmt = frame.format
-  let planar = fmt in [AV_SAMPLE_FMT_S16P.cint, AV_SAMPLE_FMT_S32P.cint,
-    AV_SAMPLE_FMT_FLTP.cint]
+  let planar = fmt in [AV_SAMPLE_FMT_U8P.cint, AV_SAMPLE_FMT_S16P.cint,
+    AV_SAMPLE_FMT_S32P.cint, AV_SAMPLE_FMT_FLTP.cint, AV_SAMPLE_FMT_DBLP.cint,
+    AV_SAMPLE_FMT_S64P.cint]
   template convert(T: typedesc, sample: untyped) =
     if count <= 0: return true
     # Through a local, since a store could alias the seq's payload pointer
@@ -131,8 +133,8 @@ proc toInt16(frame: ptr AVFrame, srcStart, count: int, dst: var seq[int16],
     let dp = cast[ptr UncheckedArray[int16]](addr dst[dstStart * dstChannels])
     for ch in 0 ..< min(frameChannels, dstChannels):
       let plane = (if planar: ch else: 0)
-      if frame.data[plane] != nil:
-        let src = frame.planeAs(plane, T)
+      let src = frame.planeAs(plane, T)
+      if src != nil:
         let (first, step) =
           if planar: (srcStart, 1)
           else: (srcStart * frameChannels + ch, frameChannels)
@@ -150,8 +152,13 @@ proc toInt16(frame: ptr AVFrame, srcStart, count: int, dst: var seq[int16],
     convert(int32, int16(ashr(x, 16)))
   elif fmt in [AV_SAMPLE_FMT_FLT.cint, AV_SAMPLE_FMT_FLTP.cint]:
     convert(cfloat, int16(max(-1.0, min(1.0, x.float64)) * 32767.0))
-  elif fmt == AV_SAMPLE_FMT_DBL.cint:
+  elif fmt in [AV_SAMPLE_FMT_DBL.cint, AV_SAMPLE_FMT_DBLP.cint]:
     convert(cdouble, int16(max(-1.0, min(1.0, x)) * 32767.0))
+  elif fmt in [AV_SAMPLE_FMT_U8.cint, AV_SAMPLE_FMT_U8P.cint]:
+    # Unsigned, with silence at 128.
+    convert(uint8, int16((x.int32 - 128) shl 8))
+  elif fmt in [AV_SAMPLE_FMT_S64.cint, AV_SAMPLE_FMT_S64P.cint]:
+    convert(int64, int16(ashr(x, 48)))
   else:
     return false
   true
@@ -272,13 +279,17 @@ proc get(getter: Getter, start, endSample: int, sequential = false): seq[int16] 
   var totalSamples = 0
   if sequential:
     let ch = getter.channels.int
-    let held = min(targetSamples, getter.carry.len div ch)
+    totalSamples = min(targetSamples, getter.carryLead)
+    getter.carryLead -= totalSamples
+    let held = min(targetSamples - totalSamples, getter.carry.len div ch)
     if held > 0:
-      copyMem(addr result[0], addr getter.carry[0], held * ch * sizeof(int16))
+      copyMem(addr result[totalSamples * ch], addr getter.carry[0],
+        held * ch * sizeof(int16))
       getter.carry.delete(0 ..< held * ch)
-    totalSamples = held
+    totalSamples += held
   else:
     getter.carry.setLen(0)
+    getter.carryLead = 0
     # A decoder started inside the stream needs its pre-roll before its
     # output is exact (AAC's overlap, MP3's bit reservoir), so seek that much
     # earlier; the frames before `start` are dropped below. The probe and the
@@ -321,9 +332,10 @@ proc get(getter: Getter, start, endSample: int, sequential = false): seq[int16] 
     let samples = frame.nb_samples
 
     # Convert frame PTS to sample position
+    let framePts = bestPts(frame)
     let frameSamplePos =
-      if frame.pts != AV_NOPTS_VALUE:
-        int64((frame.pts - startOffset).float * timeBase.num.float /
+      if framePts != AV_NOPTS_VALUE:
+        int64((framePts - startOffset).float * timeBase.num.float /
             timeBase.den.float * sampleRate.float)
       else:
         samplesProcessed.int64
@@ -333,6 +345,17 @@ proc get(getter: Getter, start, endSample: int, sequential = false): seq[int16] 
     if not sequential and frameSamplePos + samples.int64 <= start.int64:
       samplesProcessed += samples
     else:
+      # A stream that starts late, or stops for a while, has no packets
+      # there: its frames are placed by their timestamps, with silence
+      # between, which `result` already holds. What doesn't fit this read is
+      # owed to the next one, before the frame carried over to it.
+      if framePts != AV_NOPTS_VALUE and getter.carry.len == 0:
+        let gap = audioGap(start.int64 + totalSamples, frameSamplePos,
+          sampleRate).int
+        let fill = min(gap, targetSamples - totalSamples)
+        totalSamples += fill
+        getter.carryLead = gap - fill
+
       # Calculate how many samples to skip in this frame
       let samplesSkippedInFrame =
         if sequential: 0 else: max(0, start - frameSamplePos.int)
@@ -604,7 +627,7 @@ proc runFilterChain(data: seq[int16], acts: seq[Action], sourceSr: cint,
         if av_frame_get_buffer(blk, 0) < 0:
           error "Could not allocate input audio frame buffer"
         for ch in 0 ..< channels:
-          copyMem(blk.data[ch], addr inputFrame.planeAs(ch, int16)[lo],
+          copyMem(blk.planeAs(ch, int16), addr inputFrame.planeAs(ch, int16)[lo],
             n * sizeof(int16))
         let ret = av_buffersrc_write_frame(bufferSrc, blk)
         av_frame_free(addr blk)
@@ -951,11 +974,13 @@ proc loudnormOutToChunk(outF: ptr AVFrame, channels: int): seq[int16] =
 
 proc makeAudioFrames*(fmt: AVSampleFormat, timeline: ptr v3, frameSize: int, layerIndices: seq[
     int], norm: Norm,
-    cache: MediaCache = nil, fromSample = 0, stop: ptr Atomic[bool] = nil):
+    cache: MediaCache = nil, fromSample = 0, stop: ptr Atomic[bool] = nil,
+    closers: ptr seq[proc() {.closure.}] = nil):
     iterator(): (ptr AVFrame, int64) =
   ## Samples from `fromSample` on (normalizing measures the whole timeline,
   ## so it needs 0). A set `stop` ends the iterator at its next call, freeing
-  ## what it holds.
+  ## what it holds. An iterator dropped partway frees nothing, so `closers`
+  ## is given a proc that closes its sources, for a caller that may drop it.
   # What this returns outlives the call, and capturing a timeline would copy
   # it whole. So it is borrowed, by a pointer the caller takes: the address of
   # a `v3` parameter can be that of a temporary made for the call. The caller
@@ -964,6 +989,11 @@ proc makeAudioFrames*(fmt: AVSampleFormat, timeline: ptr v3, frameSize: int, lay
 
   # Paths are interned, so a path's pointer names its getter without a copy.
   var samples: Table[(ptr string, int16), Getter]
+  proc closeGetters() =
+    for getter in samples.values:
+      getter.close()
+    samples.clear()
+  if closers != nil: closers[].add closeGetters
   let targetChannels = tl.layout.nb_channels
   let tb = tl.tb
   let sr = tl.sr
@@ -1330,9 +1360,7 @@ proc makeAudioFrames*(fmt: AVSampleFormat, timeline: ptr v3, frameSize: int, lay
     rechunkBuf.setLen(keep)
 
   return iterator(): (ptr AVFrame, int64) =
-    defer:
-      for getter in samples.values:
-        getter.close()
+    defer: closeGetters()
 
     var gainLinear = 1.0'f64
     var loudnormGraph: Graph
@@ -1368,24 +1396,29 @@ proc makeAudioFrames*(fmt: AVSampleFormat, timeline: ptr v3, frameSize: int, lay
       let capture = beginLoudnormCapture()
       let firstPass = &"i={norm.i}:lra={norm.lra}:tp={norm.tp}:offset={norm.gain}:print_format=json"
       var analysisGraph = newGraph()
-      let analysisSrc = analysisGraph.add("abuffer", bufferArgs)
-      let analysisFilter = analysisGraph.add("loudnorm", firstPass)
-      let analysisSink = analysisGraph.add("abuffersink")
-      analysisGraph.linkNodes(analysisSrc, analysisFilter, analysisSink).configure()
+      # A source that fails to decode raises from the producer. The capture
+      # is the process's one: left active, it would refuse every later
+      # render in a program that outlives this one.
+      try:
+        let analysisSrc = analysisGraph.add("abuffer", bufferArgs)
+        let analysisFilter = analysisGraph.add("loudnorm", firstPass)
+        let analysisSink = analysisGraph.add("abuffersink")
+        analysisGraph.linkNodes(analysisSrc, analysisFilter, analysisSink).configure()
 
-      block:
-        let produce = newTimelineProducer()
-        for chunk in produce():
-          var f = chunkToFltpFrame(chunk, tl.layout, sr, fltpPts)
-          analysisGraph.push(f)
-          av_frame_free(addr f)
-          while analysisGraph.pullTransient() != nil:
-            discard
-      analysisGraph.flush()
-      while analysisGraph.pullTransient() != nil:
-        discard
-      analysisGraph.cleanup()
-      endLoudnormCapture(capture)
+        block:
+          let produce = newTimelineProducer()
+          for chunk in produce():
+            var f = chunkToFltpFrame(chunk, tl.layout, sr, fltpPts)
+            analysisGraph.push(f)
+            av_frame_free(addr f)
+            while analysisGraph.pullTransient() != nil:
+              discard
+        analysisGraph.flush()
+        while analysisGraph.pullTransient() != nil:
+          discard
+      finally:
+        analysisGraph.cleanup()
+        endLoudnormCapture(capture)
 
       var measuredI = norm.i
       var measuredLRA = norm.lra

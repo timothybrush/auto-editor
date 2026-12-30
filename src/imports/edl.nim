@@ -264,7 +264,7 @@ func has(track: Track, clip: Clip): bool =
   let i = track.clips.lowerBound(clip.start, byStart)
   i < track.clips.len and track.clips[i] == clip
 
-proc overwrite(track: var Track, clip: Clip) =
+proc overwrite(track: var Track, clip: Clip, effects: seq[Actions]) =
   ## Lay `clip` over the track, as an EDL event records over what was there.
   let lo = clip.start
   let hi = clip.start + clip.dur
@@ -285,7 +285,7 @@ proc overwrite(track: var Track, clip: Clip) =
       if cEnd > hi:
         var right = c
         right.start = hi
-        right.offset = c.offset + (hi - c.start)
+        right.offset = c.offsetMovedBy(effects[c.effects], hi - c.start)
         right.dur = cEnd - hi
         kept.add right
   kept.add clip
@@ -345,8 +345,8 @@ proc lay(im: var Importer, line: Line, start, dur, srcFrames: int64,
   let offset = (if speed == 0: srcFrames
                 else: int64(round(srcFrames.float64 / speed)))
   if line.video:
-    im.video.overwrite Clip(src: line.src, start: start, dur: dur,
-      offset: offset, effects: effects)
+    im.video.overwrite(Clip(src: line.src, start: start, dur: dur,
+      offset: offset, effects: effects), im.effects)
   # Two audio channels on one line are one stream's channels.
   if line.audio.len > 0:
     let (layer, stream) = im.audioLayer(line.src, min(line.audio))
@@ -356,7 +356,7 @@ proc lay(im: var Importer, line: Line, start, dur, srcFrames: int64,
     for i in 0 ..< min(layer, im.audio.len):
       if im.audio[i].has(clip): return
     while im.audio.len <= layer: im.audio.add Track()
-    im.audio[layer].overwrite clip
+    im.audio[layer].overwrite(clip, im.effects)
 
 proc transitionKind(ev: Event, line: Line, video: bool): TransitionKind =
   if ev.effect != "" and kindFromName(ev.effect, video, result): return
@@ -497,7 +497,14 @@ proc edlRead*(path: string, interner: var StringInterner,
     tb = guessRate(parsed)
     warning &"EDL has no frame rate; assumed {tb.float64:.3f} (set --time-base to override)"
 
-  var im = Importer(base: timecodeBase(tb))
+  let base = timecodeBase(tb)
+  # Only those rates skip timecode numbers. An EDL doesn't state its rate,
+  # so this one was most likely read at the wrong one.
+  if parsed.anyDrop and not (base mod 30 == 0 and tb.den != 1):
+    error &"The EDL's timecode is drop-frame, which needs 29.97 or 59.94 " &
+      &"fps, not {tb.float64:.3f} (set --time-base to override)"
+
+  var im = Importer(base: base)
   for src in sources:
     im.audioStreams[src] = probed[src].a.len
   # The sequence starts on the hour of the first record timecode.

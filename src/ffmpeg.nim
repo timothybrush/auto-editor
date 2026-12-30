@@ -279,7 +279,9 @@ type
     AV_SAMPLE_FMT_S16P,
     AV_SAMPLE_FMT_S32P,
     AV_SAMPLE_FMT_FLTP,
-    AV_SAMPLE_FMT_DBLP
+    AV_SAMPLE_FMT_DBLP,
+    AV_SAMPLE_FMT_S64,
+    AV_SAMPLE_FMT_S64P
 
   AVCodecContext* {.importc, header: "<libavcodec/avcodec.h>".} = object
     av_class*: pointer
@@ -491,7 +493,9 @@ func `$`*(layout: ref AVChannelLayout): string = $(addr layout[])
 
 type
   # https://ffmpeg.org/doxygen/8.0/structAVFrame.html
-  AVFrame* {.importc, completeStruct, header: "<libavutil/frame.h>".} = object
+  # Not a `completeStruct`: fields are added to the end between versions
+  # (`alpha_mode`), and its size is the header's to say.
+  AVFrame* {.importc, header: "<libavutil/frame.h>".} = object
     data*: array[8, ptr uint8]
     linesize*: array[8, cint]
     extended_data*: ptr ptr uint8
@@ -955,8 +959,10 @@ proc sws_scale_frame*(c: ptr SwsContext, dst, src: ptr AVFrame): cint {.importc,
     header: "<libswscale/swscale.h>".}
 
 template planeAs*(frame: ptr AVFrame, plane: int, T: typedesc): ptr UncheckedArray[T] =
-  ## A frame's data plane as an array of `T`.
-  cast[ptr UncheckedArray[T]](frame.data[plane])
+  ## An audio frame's plane as an array of `T`. Through `extended_data`:
+  ## `data` holds only the first eight of a planar frame's channels.
+  cast[ptr UncheckedArray[T]](
+    cast[ptr UncheckedArray[ptr uint8]](frame.extended_data)[plane])
 
 func planeRow*(frame: ptr AVFrame, plane, y: int): ptr UncheckedArray[uint8] {.inline.} =
   ## Row `y` of a picture's plane.

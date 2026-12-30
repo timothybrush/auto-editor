@@ -7,7 +7,7 @@
 import std/tables
 import std/macros except error
 import ../log
-import ../lib/xmllexer
+import ../lib/[paths, xmllexer]
 
 type
   XmlAttributes* = seq[(string, string)]
@@ -96,6 +96,10 @@ proc addEscaped(buf: var string, s: string) =
     of '&': buf.add "&amp;"
     of '"': buf.add "&quot;"
     of '\'': buf.add "&apos;"
+    of '\t', '\n', '\r': buf.add c
+    # XML 1.0 has no way to write the other control characters, escaped or
+    # not: a file holding one doesn't open.
+    of '\x00'..'\x08', '\x0b', '\x0c', '\x0e'..'\x1f': discard
     else: buf.add c
 
 proc addEscapedAttr(buf: var string, s: string) =
@@ -110,6 +114,7 @@ proc addEscapedAttr(buf: var string, s: string) =
     of '\t': buf.add "&#9;"
     of '\n': buf.add "&#10;"
     of '\r': buf.add "&#13;"
+    of '\x00'..'\x08', '\x0b', '\x0c', '\x0e'..'\x1f': discard
     else: buf.add c
 
 func hasText(n: XmlNode): bool =
@@ -198,9 +203,10 @@ proc writeXml*(root: XmlNode, output: string) {.raises: [AutoEditorError].} =
     w.write(root, 0, true, false)
     f.write w.buf
   except IOError:
-    error "Cannot write to: " & output
-  finally:
     f.close()
+    error "Cannot write to: " & output
+  try: f.closeChecked()
+  except IOError: error "Cannot write to: " & output
 
 # As in std/xmlparser: deeper documents could exhaust the stack.
 const xmlMaxDepth = 256

@@ -1,6 +1,6 @@
-import std/[json, strformat, strutils, tables]
+import std/[algorithm, json, strformat, strutils, tables]
 import ../[action, av, ffmpeg, log, media, timeline]
-import ../lib/[audioutil, lang]
+import ../lib/[audioutil, cliputil, lang]
 import ../util/[color, rational]
 
 proc addEffect(list: var seq[Action], val: string) {.raises: [AutoEditorError].} =
@@ -23,6 +23,25 @@ type EffectMemo = Table[seq[string], uint32]
   ## repeats a few lists across its clips, and parsing one costs far more
   ## than looking it up.
 
+proc frames(node: JsonNode, default: int64, what: string): int64
+    {.raises: [AutoEditorError].} =
+  ## A frame count or position. One past `maxFrames` is refused here, so
+  ## that sums of them can't overflow later.
+  result = (if node == nil: default else: node.getBiggestInt(default))
+  if result > maxFrames:
+    error &"Invalid {what} json value: too large"
+
+proc byStart(track: var seq[Clip]) {.raises: [AutoEditorError].} =
+  ## A track's last clip is taken to end it, and its transitions are checked
+  ## against its clips in order, so one listed out of order is put right.
+  if not track.isSorted(proc (a, b: Clip): int = cmp(a.start, b.start)):
+    track.sort(proc (a, b: Clip): int = cmp(a.start, b.start))
+  # Two clips can't share a frame of one track: the later one would cover
+  # the other, and one inside another would end the track early.
+  for i in 1 ..< track.len:
+    if track[i].start < track[i - 1].start + track[i - 1].dur:
+      error &"Clips on one track overlap at {track[i].start}"
+
 proc parseClip(node: JsonNode, interner: var StringInterner,
     effects: var seq[Actions], index: var EffectIndex, memo: var EffectMemo): Clip
     {.raises: [AutoEditorError].} =
@@ -35,9 +54,9 @@ proc parseClip(node: JsonNode, interner: var StringInterner,
       error "Invalid src json value"
     result.src = interner.intern(srcVal)
 
-  result.start = node{"start"}.getBiggestInt(-1)
-  result.dur = node{"dur"}.getBiggestInt(-1)
-  result.offset = node{"offset"}.getBiggestInt(-1)
+  result.start = node{"start"}.frames(-1, "start")
+  result.dur = node{"dur"}.frames(-1, "dur")
+  result.offset = node{"offset"}.frames(-1, "offset")
   if result.start < 0:
     error "Invalid start json value"
   if result.dur <= 0:
@@ -83,8 +102,8 @@ proc parseTransition(node: JsonNode): Transition {.raises: [AutoEditorError].} =
   let kind = node{"kind"}.getStr("")
   if not parseTransitionKind(kind, result.kind):
     error &"Unsupported transition kind: '{kind}'"
-  result.at = node{"at"}.getBiggestInt(-1)
-  result.dur = node{"dur"}.getBiggestInt(-1)
+  result.at = node{"at"}.frames(-1, "transition at")
+  result.dur = node{"dur"}.frames(-1, "transition dur")
   if result.at < 0 or result.dur <= 0:
     error "Invalid transition timing"
   case node{"alignment"}.getStr("")
@@ -160,6 +179,7 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
       var track: seq[Clip]
       for videoNode in trackNode:
         track.add(parseClip(videoNode, interner, result.effects, effectIndex, effectMemo))
+      track.byStart()
       result.v.add track
 
   # Parse audio tracks
@@ -171,6 +191,7 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
       var track: seq[Clip]
       for audioNode in trackNode:
         track.add(parseClip(audioNode, interner, result.effects, effectIndex, effectMemo))
+      track.byStart()
       result.a.add track
 
   # Subtitle streams carried through the cuts, indexed like the sources'
@@ -183,6 +204,7 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
       var track: seq[Clip]
       for clipNode in trackNode:
         track.add(parseClip(clipNode, interner, result.effects, effectIndex, effectMemo))
+      track.byStart()
       result.s.add track
 
   let cNode = jsonNode{"c"}
@@ -198,8 +220,8 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
         let textNode = cueNode{"text"}
         if textNode == nil or textNode.kind != JString:
           error "Caption cues need a 'text' string"
-        let cue = Caption(start: cueNode{"start"}.getBiggestInt(-1),
-          dur: cueNode{"dur"}.getBiggestInt(-1), text: textNode.getStr)
+        let cue = Caption(start: cueNode{"start"}.frames(-1, "caption start"),
+          dur: cueNode{"dur"}.frames(-1, "caption dur"), text: textNode.getStr)
         if cue.start < 0:
           error "Invalid caption start json value"
         if cue.dur <= 0:
@@ -213,8 +235,8 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
     var unknownColors = 0
     for m in markersNode:
       if m.kind != JObject: error "'markers' entries must be objects"
-      var marker = Marker(start: m{"start"}.getBiggestInt(-1),
-        dur: m{"dur"}.getBiggestInt(0), name: m{"name"}.getStr(""),
+      var marker = Marker(start: m{"start"}.frames(-1, "marker start"),
+        dur: m{"dur"}.frames(0, "marker dur"), name: m{"name"}.getStr(""),
         note: m{"note"}.getStr(""))
       if marker.start < 0:
         error "Invalid marker start json value"
@@ -297,8 +319,8 @@ proc parseV2*(jsonNode: JsonNode, interner: var StringInterner,
   if clipsNode != nil and clipsNode.kind == JArray:
     for chunkNode in clipsNode:
       if chunkNode.kind == JArray and chunkNode.len >= 3:
-        let start: int64 = chunkNode[0].getBiggestInt()
-        let `end`: int64 = chunkNode[1].getBiggestInt()
+        let start: int64 = chunkNode[0].frames(0, "clip start")
+        let `end`: int64 = chunkNode[1].frames(0, "clip end")
         if start < 0 or `end` <= start:
           error "Invalid clip: start must come before end"
         let effIdx = chunkNode[2].getBiggestInt()
@@ -327,8 +349,8 @@ proc parseV1*(jsonNode: JsonNode, interner: var StringInterner,
   for chunkNode in chunksNode:
     if chunkNode.kind != JArray or chunkNode.len != 3:
       error "Invalid chunk structure"
-    let start: int64 = chunkNode[0].getBiggestInt()
-    let `end`: int64 = chunkNode[1].getBiggestInt()
+    let start: int64 = chunkNode[0].frames(0, "chunk start")
+    let `end`: int64 = chunkNode[1].frames(0, "chunk end")
     if start < 0 or `end` <= start:
       error "Invalid chunk: start must come before end"
     let speed = chunkNode[2].getFloat()

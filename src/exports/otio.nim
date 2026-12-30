@@ -436,7 +436,7 @@ proc writeSolidPng(path: string, w, h: cint, bg: RGBColor) =
     error "Could not encode background PNG"
   var buf = newString(pkt.size)
   copyMem(addr buf[0], pkt.data, pkt.size)
-  try: writeFile(path, buf)
+  try: writeWhole(path, buf)
   except IOError: error "Cannot write to: " & path
 
   av_packet_free(addr pkt)
@@ -532,6 +532,9 @@ proc otioWrite*(name, output: string, tl: v3, probes: Probes) =
       tl.bg != RGBColor(red: 0, green: 0, blue: 0):
     let (dir, nm, _) = splitFile(output)
     let pngPath = dir / (nm & "-bg.png")
+    for src in tl.uniqueSources:
+      if isSameFile(src[], pngPath):
+        error "The background image would overwrite an input: " & pngPath
     writeSolidPng(pngPath, tl.res[0], tl.res[1], tl.bg.toRgb)
     videoTrackNum += 1
     children.add %*{
@@ -661,5 +664,5 @@ proc otioWrite*(name, output: string, tl: v3, probes: Probes) =
   if output == "-":
     echo pretty(timeline, indent = 4)
   else:
-    try: writeFile(output, pretty(timeline, indent = 4))
+    try: writeWhole(output, pretty(timeline, indent = 4))
     except IOError: error "Cannot write to: " & output

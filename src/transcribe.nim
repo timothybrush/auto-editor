@@ -1,6 +1,7 @@
-import std/[json, os, sequtils, strformat, strutils, typedthreads]
+import std/[atomics, json, os, sequtils, strformat, strutils, typedthreads]
 import ./[av, ffmpeg, log]
-import ./lib/[lang, pausecut, srttime]
+import ./lib/[audioutil, lang, pausecut, srttime]
+import ./util/rational
 
 type
   WhisperCtx = pointer
@@ -333,6 +334,10 @@ type
     maxLen: cint
     debug: bool
     live: bool
+    # Set by the worker when it fails, or by `run` to have it drop the jobs
+    # still queued. `failure` is read only once the worker is joined.
+    stop: Atomic[bool]
+    failure: string
 
 const MaxPending = 16 # queued utterances before capture has to wait (back-pressure)
 
@@ -345,43 +350,53 @@ proc runWhisper(a: ptr WorkerArgs, samples: seq[float32], cues: var seq[Cue]): c
 # never stalls av_read_frame and live mic audio isn't dropped. This thread alone
 # drives the run-call sequence — preserving whisper's cross-call prompt context —
 # and owns every output write (via emit); the capture thread only feeds it jobs.
+proc transcribeJob(a: ptr WorkerArgs, job: var Job) =
+  let startMs = sourceSample(job.pieces, 0) * 1000 div Rate
+  a.oc.pieces = move job.pieces
+  a.oc.segLen = job.samples.len
+  if a.debug:
+    stderr.writeLine(&"transcribing {job.samples.len} samples at {startMs} ms")
+  var cues: seq[Cue]
+  let rc =
+    if a.apple:
+      ae_speech_run(a.wctx, addr job.samples[0], job.samples.len.cint,
+        a.maxLen, segCb, addr cues)
+    elif a.parakeet:
+      ae_parakeet_run(a.wctx, addr job.samples[0], job.samples.len.cint,
+        a.threads, a.maxLen, segCb, addr cues)
+    else:
+      a.runWhisper(job.samples, cues)
+  if not (a.apple or a.parakeet) and cues.anyIt(gaveUp(it.text.len, it.t1ms - it.t0ms)):
+    # Whether whisper follows a segment or drops most of it can turn on a
+    # few samples, so a second decode of slightly shifted audio often lands.
+    var padded = newSeq[float32](RetryPadMs * Rate div 1000)
+    padded.add job.samples
+    var again: seq[Cue]
+    if a.runWhisper(padded, again) == 0 and
+        not again.anyIt(gaveUp(it.text.len, it.t1ms - it.t0ms)):
+      if a.debug:
+        stderr.writeLine(&"decoded the segment at {startMs} ms a second time")
+      cues = again.mapIt((it.text, max(it.t0ms - RetryPadMs, 0),
+        max(it.t1ms - RetryPadMs, 0)))
+  for cue in cues:
+    emit(a.oc, cue.text, cue.t0ms, cue.t1ms)
+  if rc != 0:
+    stderr.writeLine(&"transcription failed on segment at {startMs} ms; skipping")
+  # Someone is watching a live transcript; don't sit on its latest line.
+  if a.live: flushHeld(a.oc)
+
 proc whisperWorker(a: ptr WorkerArgs) {.thread.} =
   while true:
     var job = a.jobs[].recv()
     if job.samples.len == 0: break
-    let startMs = sourceSample(job.pieces, 0) * 1000 div Rate
-    a.oc.pieces = move job.pieces
-    a.oc.segLen = job.samples.len
-    if a.debug:
-      stderr.writeLine(&"transcribing {job.samples.len} samples at {startMs} ms")
-    var cues: seq[Cue]
-    let rc =
-      if a.apple:
-        ae_speech_run(a.wctx, addr job.samples[0], job.samples.len.cint,
-          a.maxLen, segCb, addr cues)
-      elif a.parakeet:
-        ae_parakeet_run(a.wctx, addr job.samples[0], job.samples.len.cint,
-          a.threads, a.maxLen, segCb, addr cues)
-      else:
-        a.runWhisper(job.samples, cues)
-    if not (a.apple or a.parakeet) and cues.anyIt(gaveUp(it.text.len, it.t1ms - it.t0ms)):
-      # Whether whisper follows a segment or drops most of it can turn on a
-      # few samples, so a second decode of slightly shifted audio often lands.
-      var padded = newSeq[float32](RetryPadMs * Rate div 1000)
-      padded.add job.samples
-      var again: seq[Cue]
-      if a.runWhisper(padded, again) == 0 and
-          not again.anyIt(gaveUp(it.text.len, it.t1ms - it.t0ms)):
-        if a.debug:
-          stderr.writeLine(&"decoded the segment at {startMs} ms a second time")
-        cues = again.mapIt((it.text, max(it.t0ms - RetryPadMs, 0),
-          max(it.t1ms - RetryPadMs, 0)))
-    for cue in cues:
-      emit(a.oc, cue.text, cue.t0ms, cue.t1ms)
-    if rc != 0:
-      stderr.writeLine(&"transcription failed on segment at {startMs} ms; skipping")
-    # Someone is watching a live transcript; don't sit on its latest line.
-    if a.live: flushHeld(a.oc)
+    # Jobs are still taken once stopped, so the sender never blocks on a full
+    # queue. An exception that left this thread would end the process.
+    if not a.stop.load:
+      try:
+        transcribeJob(a, job)
+      except CatchableError as e:
+        a.failure = e.msg
+        a.stop.store(true)
 
 type PacketSource* = proc(pkt: ptr AVPacket): cint {.gcsafe.}
   ## Fills `pkt` like av_read_frame: 0 on success, AVERROR_EAGAIN to retry,
@@ -395,7 +410,8 @@ proc fileSource*(fmtCtx: ptr AVFormatContext, stop: ptr bool): PacketSource =
 proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
     model, language: string, translate: bool, format, output: string,
     queue: int, threshold: float32, prompt: string, threads: cint,
-    splitWords, debug: bool, heardMs: ptr int64 = nil, live = false) =
+    splitWords, debug: bool, heardMs: ptr int64 = nil, live = false,
+    startPts = AV_NOPTS_VALUE) =
   ## Read `audioStream`'s packets from `readPacket` (a file or the live mic)
   ## until it ends, transcribing each detected speech segment. Output goes to
   ## `output` ("-" = stdout). `heardMs`, if given, follows how much audio has
@@ -608,7 +624,23 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
       gateFrame(outFrame)
       av_frame_unref(outFrame)
 
+  proc padGap(fr: ptr AVFrame) =
+    # A stream that starts late, or stops for a while, has no packets there.
+    # The gate hears silence for it, so a cue's time is the file's.
+    let ts = bestPts(fr)
+    if startPts == AV_NOPTS_VALUE or ts == AV_NOPTS_VALUE:
+      return
+    let pos = av_rescale_q(ts - startPts, audioStream.time_base,
+      AVRational(num: 1, den: Rate))
+    var gap = audioGap(elapsed, pos, Rate)
+    var zeros: array[WinSize, float32]
+    while gap > 0:
+      let L = min(gap, WinSize).int
+      gateWindow(cast[ptr UncheckedArray[float32]](addr zeros[0]), L)
+      gap -= L
+
   proc feed(fr: ptr AVFrame) =
+    padGap(fr)
     # abuffer refuses frames that differ from its setup, and a stream can
     # switch channel configurations mid-way (AAC): finish this graph and
     # build one for the new input.
@@ -627,8 +659,22 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
     maxLen: (if splitWords: 1.cint else: 0.cint), debug: debug, live: live)
   var worker: Thread[ptr WorkerArgs]
   createThread(worker, whisperWorker, addr wargs)
+  var joined = false
+  proc joinWorker() =
+    joined = true
+    jobs.send(Job(samples: @[])) # sentinel
+    joinThread(worker)
+    jobs.close()
+  # An error below would otherwise free the model and this frame under the
+  # worker. This runs before the defers above it do.
+  defer:
+    if not joined:
+      wargs.stop.store(true)
+      joinWorker()
 
   while true:
+    # Nothing more can be written, so the rest isn't worth transcribing.
+    if wargs.stop.load: break
     let ret = readPacket(pkt)
     if ret == AVERROR_EAGAIN:
       sleep(5)
@@ -659,10 +705,12 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
   let pending = jobs.peek()
   if pending > 0:
     stderr.writeLine(&"\nFinishing {pending} queued segment(s)...")
-  jobs.send(Job(samples: @[])) # sentinel
-  joinThread(worker)
-  jobs.close()
-  flushHeld(addr oc)
+  joinWorker()
+  if wargs.failure == "":
+    try: flushHeld(addr oc)
+    except IOError as e: wargs.failure = e.msg
+  if wargs.failure != "":
+    error &"Could not write the transcript: {wargs.failure}"
 
 proc transcribeFile*(input, model, language: string, threads: int,
     output: string, stop: ptr bool, heardMs: ptr int64 = nil) =
@@ -676,6 +724,7 @@ proc transcribeFile*(input, model, language: string, threads: int,
   let lang = if model != "apple" and isParakeetModel(model): "auto" else: language
   run(fileSource(container.formatContext, stop), container.audio[0], model, lang,
     translate = false, format = "srt", output = output,
+    startPts = container.startPts(container.audio[0]),
     queue = defaultQueue(model),
     threshold = 0.04, prompt = "", threads = threads.cint, splitWords = true,
     debug = false, heardMs = heardMs)
