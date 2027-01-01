@@ -153,6 +153,28 @@ proc parseNum(val, opt: string): float64 =
   else:
     error &"{opt} has unknown unit: {unit}"
 
+proc parseScale(val, opt: string): seq[Scale] =
+  ## `FACTOR[:ALGO][,FACTOR[:ALGO]...]`, each step scaling the one before it.
+  for step in val.split(","):
+    let parts = step.strip().split(":")
+    if parts.len > 2:
+      error &"'{step}': {opt} takes FACTOR[:ALGO]"
+    let factor = parseNum(parts[0].strip(), opt)
+    if not (factor > 0):
+      error &"{opt} must be greater than 0"
+    var algo = saBicubic
+    if parts.len == 2:
+      let name = parts[1].strip().toLowerAscii()
+      var known = false
+      for a in ScaleAlgo:
+        if $a == name:
+          (algo, known) = (a, true)
+      if not known:
+        let names = mapIt(ScaleAlgo, $it)
+        error &"{opt}: unknown scaling algorithm '{parts[1]}'" &
+          didYouMean(name, names) & "\nAlgorithms: " & names.join(", ")
+    result.add Scale(factor: factor, algo: algo)
+
 proc parseResolution(val, opt: string): (int32, int32) =
   let vals = val.strip().split(",")
   if len(vals) != 2:
@@ -219,7 +241,7 @@ when not defined(emscripten):
     let (wantVideo, wantAudio) = wantStreams(args)
     conwrite(if wantVideo: "Downloading video..." else: "Downloading audio...")
 
-    let maxHeight = args.resolution[1]
+    let maxHeight = args.resolution.get((0'i32, 0'i32))[1]
     var downloadFormat = ""
     let vid = (if maxHeight != 0: &"bestvideo[height<={maxHeight}]" else: "bestvideo")
     if wantVideo and wantAudio:
@@ -391,7 +413,7 @@ proc actionFromUserSpeed(val: float64): Actions =
   elif val <= 0.0 or val >= 99999.0: aCut
   else: newActions([Action(kind: actSpeed, val: val)])
 
-proc parseSpeedRange(val: string): (Actions, TimeSpec, TimeSpec) =
+proc parseSpeedRange(val: string): SetAction =
   let vals = val.strip().split(",")
   if vals.len < 3:
     error "--set-speed has too few arguments"
@@ -400,10 +422,10 @@ proc parseSpeedRange(val: string): (Actions, TimeSpec, TimeSpec) =
 
   let speed = parseSpeed(vals[0], "--set-speed")
   let action = actionFromUserSpeed(speed)
-  return (action, parseTime(vals[1]), parseTime(vals[2]))
+  return (action, parseTime(vals[1]), parseTime(vals[2]), false)
 
 proc parseActionAndRange(
-    val: string, args: var mainArgs): (Actions, TimeSpec, TimeSpec) =
+    val: string, args: var mainArgs): SetAction =
   let parts = splitUnescaped(val.strip(), ',', textOnly = true)
   if parts.len < 3:
     error "--set-action has too few arguments"
@@ -414,7 +436,7 @@ proc parseActionAndRange(
   # length now, since the caller appends the returned tuple next).
   let rest = extractAdds(actionStr, -1, args.setAction.len, args).strip()
   let acts = (if rest == "": aNil else: parseActions(rest))
-  return (acts, startTime, endTime)
+  return (acts, startTime, endTime, false)
 
 proc parseLabeledFlag(key: string): tuple[matched: bool, kind: CliOption, label: int] =
   ## Detect the generic `:<n>` label suffix on `--edit`/`-e` and `--when`/`-w`.
@@ -502,10 +524,10 @@ judge making cuts.
     case opt
     of coAddIn:
       let span = parseTimeRange(key, optKey)
-      args.setAction.add (aNil, span[0], span[1])
+      args.setAction.add (aNil, span[0], span[1], false)
     of coCutOut:
       let span = parseTimeRange(key, optKey)
-      args.setAction.add (aCut, span[0], span[1])
+      args.setAction.add (aCut, span[0], span[1], false)
     else:
       args.setAction.add parseSpeedRange(key)
 
@@ -597,15 +619,11 @@ judge making cuts.
     of coYtDlpExtras:
       args.ytDlpExtras = key
     of coScale:
-      video.scale = parseNum(key, expectingKey)
-      if not (video.scale > 0):
-        error &"{expectingKey} must be greater than 0"
-      video.scaleSet = true
+      video.scales = parseScale(key, expectingKey)
     of coFont:
       fallbackFont = key
     of coResolution:
-      args.resolution = parseResolution(key, expectingKey)
-      args.resolutionSet = true
+      args.resolution = some(parseResolution(key, expectingKey))
     of coBackground:
       try: args.background = some(parseColor(key))
       except ValueError as e: error e.msg
@@ -698,7 +716,7 @@ judge making cuts.
   # Multiple inputs are handled later by the multi-source render/export policy
   # in conductor.editMedia, which also covers imported timelines.
   if args.adds.len > 0:
-    requireLicense(args, "use the `add` action", "cli-add")
+    requireLicense(args.licenseKey, "use the `add` action", "cli-add")
 
   var micTempPath = ""
   defer:
