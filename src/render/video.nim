@@ -482,8 +482,17 @@ proc newSwsCtx(): ptr SwsContext =
   # sws_alloc_context defaults to a single thread.
   result.setOpt("threads", 0)
 
+func rangeOf(frame: ptr AVFrame): cint =
+  ## A YUV frame's color range: one without a tag is limited, unless its
+  ## format says otherwise.
+  if AVPixelFormat(frame.format).limitedTwin != AV_PIX_FMT_NONE: 2
+  elif frame.color_range == 0: 1
+  else: frame.color_range
+
 proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
-    height: cint = 0, ctx: ptr SwsContext = nil): ptr AVFrame =
+    height: cint = 0, ctx: ptr SwsContext = nil, colorRange: cint = 0): ptr AVFrame =
+  ## With a `colorRange` (1 limited, 2 full), a YUV result is converted to
+  ## it; without, it keeps the frame's.
   if frame == nil:
     return nil
 
@@ -493,7 +502,9 @@ proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
   let dstWidth = if width > 0: width else: srcWidth
   let dstHeight = if height > 0: height else: srcHeight
 
-  if srcFormat == format and srcWidth == dstWidth and srcHeight == dstHeight:
+  let toRange = (if format.isRgb: 0.cint else: colorRange)
+  if srcFormat == format and srcWidth == dstWidth and srcHeight == dstHeight and
+      (toRange == 0 or frame.rangeOf == toRange):
     return frame
 
   let newFrame = av_frame_alloc()
@@ -524,6 +535,8 @@ proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
     # the same matrix and range restores the stream's samples.
     newFrame.color_range = frame.color_range
     newFrame.colorspace = frame.colorspace
+  if toRange != 0:
+    newFrame.color_range = toRange
 
   var ret = av_frame_get_buffer(newFrame, 32)
   if ret < 0:
@@ -1327,13 +1340,42 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
           encoderCtx.pix_fmt != AV_PIX_FMT_NONE:
         pix_fmt = AVPixelFormat(cn.video[0].codecpar.format)
 
-  let userFmt = video.pixFmt != ""
+  let userFmt = video.pixFmt != AV_PIX_FMT_NONE
   if userFmt:
-    pix_fmt = av_get_pix_fmt(cstring(video.pixFmt))
-    if pix_fmt == AV_PIX_FMT_NONE:
-      error &"Unknown pixel format: {video.pixFmt}"
+    pix_fmt = video.pixFmt
 
   let pixFmts = codec.supportedPixFmts
+  var colorRange = video.colorRange
+  let twin = pix_fmt.limitedTwin
+  if twin != AV_PIX_FMT_NONE and userFmt:
+    warning &"j pix_fmts are deprecated. Set: -pix_fmt {twin} -color_range pc instead."
+  proc lists(format: AVPixelFormat): bool =
+    if pixFmts == nil: return true
+    var i = 0
+    while pixFmts[i].cint != -1:
+      if pixFmts[i] == format: return true
+      i += 1
+
+  # A full-range format, asked for or the source's, can't hold another
+  # range: the plain format takes either, by its tag.
+  if twin != AV_PIX_FMT_NONE and (userFmt or colorRange != crSource):
+    if colorRange == crSource:
+      colorRange = crFull
+    if lists(twin):
+      pix_fmt = twin
+    elif userFmt:
+      # Named, it's kept; one the encoder lacks is refused below.
+      if colorRange == crLimited and lists(pix_fmt):
+        error &"Encoder {codec.name} only takes {$pix_fmt} in full range"
+    elif colorRange == crLimited or not lists(pix_fmt):
+      # The source's: the nearest format the encoder has is picked below.
+      pix_fmt = twin
+  # What every frame is converted to, or 0 to leave each as it comes.
+  let outRange = (case colorRange
+    of crSource: 0.cint
+    of crLimited: 1.cint
+    of crFull: 2.cint)
+
   var needValidFmt = true
   if pixFmts != nil:
     var i = 0
@@ -1346,12 +1388,14 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
   if needValidFmt:
     # A format the user asked for by name must not be silently swapped.
     if userFmt and pixFmts != nil:
-      error &"Encoder {codec.name} does not support pixel format: {video.pixFmt}"
+      error &"Encoder {codec.name} does not support pixel format: {$video.pixFmt}"
     if pixFmts != nil:
       let best = avcodec_find_best_pix_fmt_of_list(pixFmts, pix_fmt, 0, nil)
       pix_fmt = if best != AV_PIX_FMT_NONE: best else: AV_PIX_FMT_YUV420P
     else:
       pix_fmt = AV_PIX_FMT_YUV420P
+  if colorRange == crLimited and pix_fmt.limitedTwin != AV_PIX_FMT_NONE:
+    error &"Encoder {codec.name} only takes full-range video"
 
   if video.profile != "":
     encoderCtx.setProfileOrErr(video.profile)
@@ -1387,6 +1431,8 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
   if not pix_fmt.isRgb and encoderCtx.colorspace.int == 0: # AVCOL_SPC_RGB
     encoderCtx.colorspace = 2 # AVCOL_SPC_UNSPECIFIED
     encoderCtx.color_range = 0 # AVCOL_RANGE_UNSPECIFIED
+  if outRange != 0 and not pix_fmt.isRgb:
+    encoderCtx.color_range = outRange
 
   if encode:
     encoderCtx.open()
@@ -2513,7 +2559,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
         frame = scaled
     if opts.videoHook != nil:
       frame = opts.videoHook(frame, opts.videoHookData)
-    let reformatted = frame.reformat(pix_fmt, ctx = reformatCtx)
+    let reformatted = frame.reformat(pix_fmt, ctx = reformatCtx, colorRange = outRange)
     if reformatted != nil and reformatted != frame:
       av_frame_free(addr frame)
       frame = reformatted
