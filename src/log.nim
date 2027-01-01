@@ -113,6 +113,7 @@ type
     saLanczos = "lanczos"
     saSpline = "spline"
   ColorRange* = enum
+    ## Named as FFmpeg names it, and numbered as its AVColorRange.
     crSource = "source" ## as the first video has it
     crLimited = "tv"
     crFull = "pc"
@@ -359,7 +360,7 @@ proc fatal*(msg: string) {.noreturn, raises: [].} =
     discard
   cExit(1)
 
-proc error*(msg: string) {.noreturn, raises: [AutoEditorError].} =
+proc error*(msg: sink string) {.noreturn, raises: [AutoEditorError].} =
   raise newException(AutoEditorError, msg)
 
 
