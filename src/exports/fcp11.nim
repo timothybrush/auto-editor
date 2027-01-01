@@ -203,7 +203,7 @@ proc addMarkers(asset: XmlNode, tl: v3, clip: Clip, startPoint, lo, hi: int64) =
         "value": m.name,
       }
       if m.note != "": attrs.add ("note", m.note)
-      marker.attrs = attrs.toXmlAttributes
+      marker.attrs = attrs
       asset.add marker
 
 proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
@@ -315,13 +315,17 @@ proc fcp11WriteXml*(groupName, output: string, tl: v3, probes: Probes, resolve: 
   var ptrToIdx = initTable[ptr string, int]()
 
   var sources: seq[MediaInfo]
-  for track in tl.v & tl.a:
-    for clip in track:
-      if clip.src != nil and clip.src notin ptrToIdx:
-        ptrToIdx[clip.src] = sources.len
-        sources.add probes.probe(clip.src[])
+  template addSources(tracks: seq[seq[Clip]]) =
+    for track in tracks:
+      for clip in track:
+        if clip.src != nil and clip.src notin ptrToIdx:
+          ptrToIdx[clip.src] = sources.len
+          sources.add probes.probe(clip.src[])
+  addSources tl.v
+  addSources tl.a
 
-  for i, mi in sources:
+  for i in 0 ..< sources.len:
+    let mi {.cursor.} = sources[i]
     # An asset's duration is that of the source media itself, not the
     # (shorter) edited timeline. Clips reference positions in the source.
     let assetDur = int(mi.duration * tl.tb)

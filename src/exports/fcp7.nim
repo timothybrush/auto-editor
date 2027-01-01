@@ -36,7 +36,7 @@ func setTbNtsc(tb: AVRational): (int64, string) =
   return (int64(tb.num div tb.den), "FALSE")
 
 
-func elem(tag, text: string): XmlNode =
+func elem(tag, text: sink string): XmlNode =
   let e = newElement(tag)
   e.add newText(text)
   return e
@@ -247,7 +247,7 @@ type FileDefs = object
 
 proc makeFiledef(files: var FileDefs, clipitem: XmlNode, mi: MediaInfo,
     tl: v3, timebase: int64, ntsc: string) =
-  let pathurl = files.urls[mi]
+  let pathurl {.cursor.} = files.urls[mi]
   let filedef = <>file(id = files.ids[mi])
   if pathurl notin files.written:
     # Premiere holds a still for the length given; blank, it ignores the
@@ -277,7 +277,8 @@ proc planPremiereAudio(tl: v3, ptrToMi: Table[ptr string, MediaInfo],
   ## from currentExplodedTrackIndex, so a mono source's second exploded track
   ## would read a non-existent channel and play silent on one side.
   var nextId = firstAudioId
-  for layerIdx, alayer in tl.a:
+  for layerIdx in 0 ..< tl.a.len:
+    let alayer {.cursor.} = tl.a[layerIdx]
     # Any clip's, not the first's: that one may be a gap or a silenced hold.
     var channels = 1
     for aclip in alayer:
@@ -314,14 +315,14 @@ proc premiereWriteAudio(audio: XmlNode, files: var FileDefs, tl: v3,
 
   let hasVideo = tl.hasBaseVideo
   var transitionPlans = newSeq[seq[TransitionLink]](tl.a.len)
-  for i, layer in tl.a:
+  for i in 0 ..< tl.a.len:
     let transitions = (if i < tl.at.len: tl.at[i] else: @[])
-    transitionPlans[i] = transitionPlan(layer, transitions)
+    transitionPlans[i] = transitionPlan(tl.a[i], transitions)
   for atrack in audioPlan:
-    let alayer = tl.a[atrack.layerIdx]
+    let alayer {.cursor.} = tl.a[atrack.layerIdx]
     let track = newElement("track")
     let transitions = (if atrack.layerIdx < tl.at.len: tl.at[atrack.layerIdx] else: @[])
-    let transitionLinks = transitionPlans[atrack.layerIdx]
+    let transitionLinks {.cursor.} = transitionPlans[atrack.layerIdx]
     track.attrs = {
       "currentExplodedTrackIndex": $atrack.explodedIndex,
       "totalExplodedTrackCount": (if atrack.isStereo: "2" else: "1"),
@@ -337,7 +338,7 @@ proc premiereWriteAudio(audio: XmlNode, files: var FileDefs, tl: v3,
           let t = transitions[transitionLinks[j].incoming]
           if t.alignment == taStart:
             track.add dissolveItem(t, "audio", timebase, ntsc)
-        let src = ptrToMi[aclip.src]
+        let src {.cursor.} = ptrToMi[aclip.src]
 
         var startVal = $aclip.start
         var endVal = $(aclip.start + aclip.dur)
@@ -512,7 +513,8 @@ proc fcp7WriteXml*(name, output: string, tl: v3, probes: Probes) =
   video.add vformat
 
   if hasVideo:
-    for vIdx, vlayer in tl.v:
+    for vIdx in 0 ..< tl.v.len:
+      let vlayer {.cursor.} = tl.v[vIdx]
       if vlayer.len != 0:
         let track = newElement("track")
         let trackStart = videoTrackStart[vIdx]
@@ -528,7 +530,7 @@ proc fcp7WriteXml*(name, output: string, tl: v3, probes: Probes) =
               let t = transitions[transitionLinks[j].incoming]
               if t.alignment == taStart:
                 track.add dissolveItem(t, "video", timebase, ntsc)
-            let mi = ptrToMi[clip.src]
+            let mi {.cursor.} = ptrToMi[clip.src]
             let still = mi.isStill
             var startVal = $clip.start
             var endVal = $(clip.start + clip.dur)
